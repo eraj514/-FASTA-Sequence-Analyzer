@@ -2,9 +2,12 @@
 import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
+import base64
+import html
 import re
 from difflib import SequenceMatcher
-from io import StringIO
+from io import BytesIO
+from itertools import combinations
 
 st.set_page_config(
     page_title="FASTA Sequence Analyzer",
@@ -71,13 +74,30 @@ def parse_fasta(file_content):
             "Sequence": sequence.upper()
         })
 
+    # Give repeated identifiers a unique name
+    seen = set()
+    for item in sequences:
+        base, name, n = item["Identifier"], item["Identifier"], 2
+        while name in seen:
+            name, n = f"{base}_{n}", n + 1
+        item["Identifier"] = name
+        seen.add(name)
+
     return sequences
+
+
+# Chart as an image inside the HTML report
+def figure_to_html(fig):
+    buffer = BytesIO()
+    fig.savefig(buffer, format="png", bbox_inches="tight")
+    image = base64.b64encode(buffer.getvalue()).decode()
+    return f'<img style="max-width:100%" src="data:image/png;base64,{image}">'
 
 
 # Sequence analysis
 def analyze_sequence(sequence):
     valid = set("ACGTN")
-    is_valid = all(base in valid for base in sequence)
+    is_valid = bool(sequence) and all(base in valid for base in sequence)
 
     length = len(sequence)
 
@@ -166,13 +186,13 @@ def translate(sequence):
 # File upload
 uploaded_file = st.file_uploader(
     "Upload your FASTA file",
-    type=["fasta", "fa", "txt"]
+    type=["fasta", "fa", "fna", "txt"]
 )
 
 if uploaded_file is not None:
 
     content = uploaded_file.getvalue().decode(
-        "utf-8", errors="replace"
+        "utf-8-sig", errors="replace"
     )
 
     sequences = parse_fasta(content)
@@ -207,7 +227,7 @@ if uploaded_file is not None:
     df = pd.DataFrame(results)
 
     st.subheader("2. Sequence Information")
-    st.dataframe(df, use_container_width=True)
+    st.dataframe(df, width="stretch", hide_index=True)
 
     st.subheader("3. Select a Sequence")
 
@@ -261,6 +281,7 @@ if uploaded_file is not None:
     ax.set_ylabel("Count")
     ax.set_title("Nucleotide Composition")
     st.pyplot(fig)
+    report_figures = [figure_to_html(fig)]
     plt.close(fig)
 
     st.subheader("6. DNA Sequence Operations")
@@ -283,17 +304,17 @@ if uploaded_file is not None:
     st.subheader("7. Start and Stop Codons")
 
     start_positions = [
-        i for i in range(len(dna) - 2)
+        i + 1 for i in range(len(dna) - 2)
         if dna[i:i+3] == "ATG"
     ]
 
     stop_positions = [
-        i for i in range(len(dna) - 2)
+        i + 1 for i in range(len(dna) - 2)
         if dna[i:i+3] in ["TAA", "TAG", "TGA"]
     ]
 
-    st.write("Start codon positions (ATG):", start_positions)
-    st.write("Stop codon positions:", stop_positions)
+    st.write("Start codon positions (ATG):", ", ".join(map(str, start_positions)) or "None")
+    st.write("Stop codon positions:", ", ".join(map(str, stop_positions)) or "None")
 
     st.subheader("8. Motif Search")
 
@@ -306,7 +327,7 @@ if uploaded_file is not None:
             st.error("Enter a valid DNA motif using A, T, G, C or N.")
         else:
             positions = [
-                match.start()
+                match.start() + 1
                 for match in re.finditer(
                     f"(?={re.escape(motif)})", dna
                 )
@@ -314,45 +335,36 @@ if uploaded_file is not None:
 
             st.write("Motif:", motif)
             st.write("Occurrences:", len(positions))
-            st.write("Positions (0-based):", positions)
+            st.write("Positions (1-based):", ", ".join(map(str, positions)) or "None")
 
     st.subheader("9. Sequence Comparison")
 
     if len(sequences) >= 2:
 
-        ids = [item["Identifier"] for item in sequences]
+        lookup = {item["Identifier"]: item["Sequence"] for item in sequences}
 
-        first_id = st.selectbox(
-            "First sequence",
-            ids,
-            key="first"
+        chosen = st.multiselect(
+            "Choose two or more sequences",
+            list(lookup),
+            default=list(lookup)[:2]
         )
 
-        second_id = st.selectbox(
-            "Second sequence",
-            ids,
-            index=1,
-            key="second"
-        )
-
-        first_seq = next(
-            item["Sequence"] for item in sequences
-            if item["Identifier"] == first_id
-        )
-
-        second_seq = next(
-            item["Sequence"] for item in sequences
-            if item["Identifier"] == second_id
-        )
-
-        similarity = SequenceMatcher(
-            None, first_seq, second_seq
-        ).ratio() * 100
-
-        st.metric(
-            "Sequence Similarity (approximate)",
-            f"{similarity:.2f}%"
-        )
+        if len(chosen) >= 2:
+            comparison = [
+                {
+                    "Sequence 1": first,
+                    "Sequence 2": second,
+                    "Length difference": abs(len(lookup[first]) - len(lookup[second])),
+                    "Similarity (%)": round(SequenceMatcher(
+                        None, lookup[first], lookup[second], autojunk=False
+                    ).ratio() * 100, 2)
+                }
+                for first, second in combinations(chosen, 2)
+            ]
+            st.dataframe(pd.DataFrame(comparison), hide_index=True)
+            st.caption("Approximate character-based similarity, not a biological alignment.")
+        else:
+            st.info("Select at least two sequences.")
 
     else:
         st.info("Upload at least two sequences to compare them.")
@@ -371,6 +383,7 @@ if uploaded_file is not None:
     ax.tick_params(axis="x", rotation=45)
 
     st.pyplot(fig)
+    report_figures.append(figure_to_html(fig))
     plt.close(fig)
 
     st.subheader("11. AT Content Comparison")
@@ -387,22 +400,21 @@ if uploaded_file is not None:
     ax.tick_params(axis="x", rotation=45)
 
     st.pyplot(fig)
+    report_figures.append(figure_to_html(fig))
     plt.close(fig)
 
     st.subheader("12. Sequence Length Distribution")
 
     fig, ax = plt.subplots()
 
-    ax.bar(
-        df["Identifier"],
-        df["Length"]
-    )
-
-    ax.set_ylabel("Sequence Length")
+    ax.hist(df["Length"], bins=min(20, max(5, len(df))), edgecolor="white")
+    ax.set_xlabel("Sequence Length (bp)")
+    ax.set_ylabel("Number of Sequences")
+    ax.yaxis.get_major_locator().set_params(integer=True)
     ax.set_title("Sequence Length Distribution")
-    ax.tick_params(axis="x", rotation=45)
 
     st.pyplot(fig)
+    report_figures.append(figure_to_html(fig))
     plt.close(fig)
 
     st.subheader("13. Export Results")
@@ -427,6 +439,13 @@ if uploaded_file is not None:
         report += f"Description: {item['Description']}\n"
         report += f"Sequence: {item['Sequence']}\n"
         report += f"Length: {result['Length']}\n"
+        report += f"Valid DNA: {'Yes' if result['Valid'] else 'No'}\n"
+        report += "Composition: " + ", ".join(f"{b}={result[b]}" for b in "ATGCN") + "\n"
+        if motif and re.fullmatch(r"[ACGTN]+", motif):
+            found = [m.start() + 1 for m in re.finditer(f"(?={motif})", item["Sequence"])]
+            report += f"Motif {motif}: {len(found)} occurrence(s) at {found}\n"
+        else:
+            report += "Motif analysis: no valid motif entered\n"
         report += f"GC Content: {result['GC Content (%)']}%\n"
         report += f"AT Content: {result['AT Content (%)']}%\n"
         report += f"Complement: {complement(item['Sequence'])}\n"
@@ -440,6 +459,21 @@ if uploaded_file is not None:
         data=report,
         file_name="FASTA_Analysis_Report.txt",
         mime="text/plain"
+    )
+
+    html_report = (
+        "<!doctype html><meta charset='utf-8'><title>FASTA Analysis Report</title>"
+        f"<pre style='white-space:pre-wrap;word-break:break-all'>{html.escape(report)}</pre>"
+        "<h2>Summary Visualizations</h2>"
+        "<p>Composition chart is for the selected sequence.</p>"
+        + "".join(report_figures)
+    )
+
+    st.download_button(
+        "Download Report with Charts (HTML)",
+        data=html_report,
+        file_name="FASTA_Analysis_Report.html",
+        mime="text/html"
     )
 
 else:
